@@ -1,6 +1,6 @@
 #![no_main]
 
-use alloy_rlp::{Decodable, Header};
+use alloy_rlp::{Decodable, Header, RlpList};
 use libfuzzer_sys::fuzz_target;
 
 /// A zero-sized eager list item. Decoding a `Vec<RawItem>` exercises Alloy's normal list decoder:
@@ -26,25 +26,32 @@ fn eager(input: &[u8]) -> alloy_rlp::Result<(usize, usize)> {
     Ok((items.len(), input.len() - buf.len()))
 }
 
-/// The pre-API reference cursor. The stacked `RlpList` change replaces this implementation with
-/// the public cursor while retaining this differential oracle.
-fn borrowed_reference(input: &[u8]) -> alloy_rlp::Result<(usize, usize)> {
+/// Traverses the list with the public borrowed cursor and also checks its bounded count API.
+fn borrowed(input: &[u8], limit: usize) -> alloy_rlp::Result<(usize, usize, usize)> {
     let mut buf = input;
-    let mut payload = Header::decode_bytes(&mut buf, true)?;
+    let mut list = RlpList::decode(&mut buf)?;
     let mut count = 0;
 
-    while !payload.is_empty() {
-        let raw = payload;
-        let mut remainder = raw;
-        let header = Header::decode(&mut remainder)?;
-        let header_length = raw.len() - remainder.len();
-        payload = &raw[header_length + header.payload_length..];
+    while list.next_raw()?.is_some() {
         count += 1;
     }
 
-    Ok((count, input.len() - buf.len()))
+    let mut buf = input;
+    let mut list = RlpList::decode(&mut buf)?;
+    let bounded_count = list.count_at_most(limit)?;
+
+    Ok((count, bounded_count, input.len() - buf.len()))
 }
 
 fuzz_target!(|input: &[u8]| {
-    assert_eq!(eager(input), borrowed_reference(input));
+    let limit = input.first().copied().unwrap_or_default() as usize;
+    match (eager(input), borrowed(input, limit)) {
+        (Ok((eager_count, eager_consumed)), Ok((raw_count, bounded_count, raw_consumed))) => {
+            assert_eq!(eager_count, raw_count);
+            assert_eq!(eager_consumed, raw_consumed);
+            assert_eq!(bounded_count, eager_count.min(limit.saturating_add(1)));
+        }
+        (Err(_), Err(_)) => {}
+        (eager, borrowed) => panic!("eager={eager:?}, borrowed={borrowed:?}"),
+    }
 });
